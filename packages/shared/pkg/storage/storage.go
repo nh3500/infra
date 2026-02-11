@@ -14,6 +14,7 @@ import (
 
 	"github.com/e2b-dev/infra/packages/shared/pkg/env"
 	"github.com/e2b-dev/infra/packages/shared/pkg/limit"
+	"github.com/e2b-dev/infra/packages/shared/pkg/storage/compress"
 	"github.com/e2b-dev/infra/packages/shared/pkg/utils"
 )
 
@@ -63,7 +64,7 @@ type StorageProvider interface {
 	DeleteObjectsWithPrefix(ctx context.Context, prefix string) error
 	UploadSignedURL(ctx context.Context, path string, ttl time.Duration) (string, error)
 	OpenBlob(ctx context.Context, path string, objectType ObjectType) (Blob, error)
-	OpenSeekable(ctx context.Context, path string, seekableObjectType SeekableObjectType) (Seekable, error)
+	OpenSeekable(ctx context.Context, path string, seekableObjectType SeekableObjectType, compressed bool) (Seekable, error)
 	GetDetails() string
 }
 
@@ -81,7 +82,7 @@ type SeekableReader interface {
 
 type SeekableWriter interface {
 	// Store entire file
-	StoreFile(ctx context.Context, path string) error
+	StoreFile(ctx context.Context, path string, compressConfig *compress.Config) error
 }
 
 type Seekable interface {

@@ -40,6 +40,8 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 	sbxlogger "github.com/e2b-dev/infra/packages/shared/pkg/logger/sandbox"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage"
+	compresspkg "github.com/e2b-dev/infra/packages/shared/pkg/storage/compress"
+	headers "github.com/e2b-dev/infra/packages/shared/pkg/storage/header"
 	"github.com/e2b-dev/infra/packages/shared/pkg/utils"
 )
 
@@ -51,6 +53,7 @@ func main() {
 	coldStart := flag.Bool("cold", false, "clear cache between iterations (cold start each time)")
 	noPrefetch := flag.Bool("no-prefetch", false, "disable memory prefetching")
 	verbose := flag.Bool("v", false, "verbose logging")
+	compressFlag := flag.Bool("compress", false, "enable zstd seekable compression")
 
 	// Command execution (no pause)
 	cmd := flag.String("cmd", "", "execute command in sandbox and exit (no snapshot)")
@@ -120,6 +123,10 @@ func main() {
 	go func() { <-sig; fmt.Println("\n🛑 Stopping..."); cancel() }()
 
 	isRemoteStorage := strings.HasPrefix(*storagePath, "gs://")
+	var compressConfig *compresspkg.Config
+	if *compressFlag {
+		compressConfig = compresspkg.DefaultConfig()
+	}
 	pauseOpts := pauseOptions{
 		immediate:       *pause,
 		signalName:      *signalPause,
@@ -128,6 +135,7 @@ func main() {
 		isRemoteStorage: isRemoteStorage,
 		newBuildID:      outputBuildID,
 		iterations:      *iterations,
+		compressConfig:  compressConfig,
 	}
 
 	runOpts := runOptions{
@@ -154,7 +162,8 @@ type pauseOptions struct {
 	storagePath     string
 	isRemoteStorage bool
 	newBuildID      string
-	iterations      int // for benchmarking pause (only with immediate)
+	iterations      int  // for benchmarking pause (only with immediate)
+	compressConfig  *compresspkg.Config // enable zstd seekable compression when non-nil
 }
 
 func (p pauseOptions) enabled() bool {
@@ -624,20 +633,23 @@ func (r *runner) pauseOnce(ctx context.Context, opts pauseOptions, verbose bool)
 		templateFiles := storage.TemplateFiles{BuildID: opts.newBuildID}
 		if opts.isRemoteStorage {
 			fmt.Println("📤 Uploading snapshot...")
-			if err := snapshot.Upload(ctx, r.storage, templateFiles); err != nil {
+			if err := snapshot.Upload(ctx, r.storage, templateFiles, opts.compressConfig); err != nil {
 				return timings, fmt.Errorf("failed to upload snapshot: %w", err)
 			}
 			fmt.Println("✅ Snapshot uploaded successfully")
 		} else {
 			fmt.Println("💾 Saving snapshot to local storage...")
-			if err := snapshot.Upload(ctx, r.storage, templateFiles); err != nil {
+			if err := snapshot.Upload(ctx, r.storage, templateFiles, opts.compressConfig); err != nil {
 				return timings, fmt.Errorf("failed to save snapshot: %w", err)
 			}
 			fmt.Println("✅ Snapshot saved successfully")
 		}
 
 		fmt.Printf("\n✅ Build finished: %s\n", opts.newBuildID)
-		printArtifactSizes(opts.storagePath, opts.newBuildID)
+		if opts.compressConfig != nil {
+			fmt.Printf("   Compression: %s\n", opts.compressConfig)
+		}
+		printArtifactSizes(ctx, r.storage, opts.newBuildID, opts.compressConfig != nil)
 	}
 
 	return timings, nil
@@ -1095,43 +1107,102 @@ func parseSignal(name string) os.Signal {
 	return signals[name]
 }
 
-// printArtifactSizes prints artifact sizes
-func printArtifactSizes(_, buildID string) {
+// printArtifactSizes prints artifact sizes using the storage provider
+func printArtifactSizes(ctx context.Context, persistence storage.StorageProvider, buildID string, compressed bool) {
+	fmt.Println("\n📦 Artifacts:")
+
+	printSeekableArtifact(ctx, persistence, buildID, "Memfile", storage.MemfileName, storage.MemfileObjectType, compressed)
+	printSeekableArtifact(ctx, persistence, buildID, "Rootfs", storage.RootfsName, storage.RootFSObjectType, compressed)
+
 	basePath := os.Getenv("LOCAL_TEMPLATE_STORAGE_BASE_PATH")
-	if basePath == "" {
+	if basePath != "" {
+		dir := filepath.Join(basePath, buildID)
+		for _, a := range cmdutil.SmallArtifacts() {
+			path := filepath.Join(dir, a.File)
+			if actual, err := cmdutil.GetActualFileSize(path); err == nil {
+				fmt.Printf("   %s: %d KB\n", a.Name, actual>>10)
+			}
+		}
+	}
+}
+
+func printSeekableArtifact(ctx context.Context, persistence storage.StorageProvider, buildID, name, fileName string, objectType storage.SeekableObjectType, compressed bool) {
+	headerPath := buildID + "/" + fileName + storage.HeaderSuffix
+	dataPath := buildID + "/" + fileName
+
+	h := getHeaderFromStorage(ctx, persistence, headerPath)
+
+	rawObj, err := persistence.OpenSeekable(ctx, dataPath, objectType, false)
+	if err != nil {
+		return
+	}
+	diskSize, err := rawObj.Size(ctx)
+	if err != nil {
 		return
 	}
 
-	dir := filepath.Join(basePath, buildID)
+	var totalSize, blockSize uint64
+	if h != nil {
+		totalSize = h.Metadata.Size
+		blockSize = h.Metadata.BlockSize
+	}
 
-	fmt.Println("\n📦 Artifacts:")
-
-	for _, a := range cmdutil.MainArtifacts() {
-		path := filepath.Join(dir, a.File)
-		_, actual, err := cmdutil.GetFileSizes(path)
-		if err != nil {
-			continue
-		}
-
-		headerPath := filepath.Join(dir, a.HeaderFile)
-		totalSize, blockSize := cmdutil.GetHeaderInfo(headerPath)
+	if !compressed {
 		if totalSize == 0 {
-			fmt.Printf("   %s: %d MB (this layer)\n", a.Name, actual>>20)
-
-			continue
+			fmt.Printf("   %s: %d MB (this layer)\n", name, diskSize>>20)
+		} else {
+			pct := float64(diskSize) / float64(totalSize) * 100
+			fmt.Printf("   %s: %d MB diff / %d MB total (%.1f%%), block size: %d KB\n",
+				name, diskSize>>20, totalSize>>20, pct, blockSize>>10)
 		}
-
-		pct := float64(actual) / float64(totalSize) * 100
-		fmt.Printf("   %s: %d MB diff / %d MB total (%.1f%%), block size: %d KB\n",
-			a.Name, actual>>20, totalSize>>20, pct, blockSize>>10)
+		return
 	}
 
-	for _, a := range cmdutil.SmallArtifacts() {
-		path := filepath.Join(dir, a.File)
-		if actual, err := cmdutil.GetActualFileSize(path); err == nil {
-			fmt.Printf("   %s: %d KB\n", a.Name, actual>>10)
+	var uncompressedSize uint64
+	if h != nil {
+		bid, _ := uuid.Parse(buildID)
+		if ft := h.GetFrameTable(bid); ft != nil {
+			uncompressedSize = ft.UncompressedSize
 		}
 	}
+	if uncompressedSize == 0 {
+		uncompressedSize = uint64(diskSize)
+	}
+
+	ratio := float64(uncompressedSize) / float64(diskSize)
+	if totalSize > 0 {
+		fmt.Printf("   %s: %d MB total, %d MB diff, %d MB compressed (%.1f:1), block size: %d KB\n",
+			name, totalSize>>20, uncompressedSize>>20, diskSize>>20, ratio, blockSize>>10)
+	} else {
+		fmt.Printf("   %s: %d MB diff, %d MB compressed (%.1f:1)\n",
+			name, uncompressedSize>>20, diskSize>>20, ratio)
+	}
+}
+
+func getHeaderFromStorage(ctx context.Context, persistence storage.StorageProvider, headerPath string) *headers.Header {
+	basePath := os.Getenv("LOCAL_TEMPLATE_STORAGE_BASE_PATH")
+
+	var data []byte
+	var err error
+
+	if basePath != "" {
+		data, err = os.ReadFile(filepath.Join(basePath, headerPath))
+	} else {
+		obj, e := persistence.OpenBlob(ctx, headerPath, storage.MemfileHeaderObjectType)
+		if e != nil {
+			return nil
+		}
+		data, err = storage.GetBlob(ctx, obj)
+	}
+	if err != nil {
+		return nil
+	}
+
+	h, err := headers.DeserializeBytes(data)
+	if err != nil {
+		return nil
+	}
+	return h
 }
 
 // Benchmark output formatting

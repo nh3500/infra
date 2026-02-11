@@ -8,6 +8,7 @@ import (
 	"github.com/e2b-dev/infra/packages/orchestrator/internal/sandbox/block"
 	blockmetrics "github.com/e2b-dev/infra/packages/orchestrator/internal/sandbox/block/metrics"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage"
+	"github.com/e2b-dev/infra/packages/shared/pkg/storage/header"
 	"github.com/e2b-dev/infra/packages/shared/pkg/utils"
 )
 
@@ -25,6 +26,7 @@ type StorageDiff struct {
 	blockSize   int64
 	metrics     blockmetrics.Metrics
 	persistence storage.StorageProvider
+	frameTable  *header.FrameTable
 }
 
 var _ Diff = (*StorageDiff)(nil)
@@ -44,6 +46,7 @@ func newStorageDiff(
 	blockSize int64,
 	metrics blockmetrics.Metrics,
 	persistence storage.StorageProvider,
+	frameTable *header.FrameTable,
 ) (*StorageDiff, error) {
 	storagePath := storagePath(buildId, diffType)
 	storageObjectType, ok := storageObjectType(diffType)
@@ -62,6 +65,7 @@ func newStorageDiff(
 		metrics:           metrics,
 		persistence:       persistence,
 		cacheKey:          GetDiffStoreKey(buildId, diffType),
+		frameTable:        frameTable,
 	}, nil
 }
 
@@ -81,12 +85,29 @@ func (b *StorageDiff) CacheKey() DiffStoreKey {
 }
 
 func (b *StorageDiff) Init(ctx context.Context) error {
-	obj, err := b.persistence.OpenSeekable(ctx, b.storagePath, b.storageObjectType)
-	if err != nil {
-		return err
+	var reader storage.SeekableReader
+
+	if b.frameTable != nil {
+		// Frame table from header — open raw, decompress using frame info.
+		raw, err := b.persistence.OpenSeekable(ctx, b.storagePath, b.storageObjectType, false)
+		if err != nil {
+			return err
+		}
+		cr, err := newCompressedSeekable(raw, b.frameTable)
+		if err != nil {
+			return fmt.Errorf("compressed reader: %w", err)
+		}
+		reader = cr
+	} else {
+		// No frame table — auto-detect from data file footer (backward compat).
+		obj, err := b.persistence.OpenSeekable(ctx, b.storagePath, b.storageObjectType, true)
+		if err != nil {
+			return err
+		}
+		reader = obj
 	}
 
-	size, err := obj.Size(ctx)
+	size, err := reader.Size(ctx)
 	if err != nil {
 		errMsg := fmt.Errorf("failed to get object size: %w", err)
 		b.chunker.SetError(errMsg)
@@ -94,7 +115,7 @@ func (b *StorageDiff) Init(ctx context.Context) error {
 		return errMsg
 	}
 
-	chunker, err := block.NewChunker(size, b.blockSize, obj, b.cachePath, b.metrics)
+	chunker, err := block.NewChunker(size, b.blockSize, reader, b.cachePath, b.metrics)
 	if err != nil {
 		errMsg := fmt.Errorf("failed to create chunker: %w", err)
 		b.chunker.SetError(errMsg)

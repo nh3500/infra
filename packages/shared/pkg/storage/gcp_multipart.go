@@ -23,6 +23,7 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
+	"github.com/e2b-dev/infra/packages/shared/pkg/storage/compress"
 )
 
 const (
@@ -365,4 +366,80 @@ func (m *MultipartUploader) uploadParts(ctx context.Context, maxConcurrency int,
 	}
 
 	return parts, nil
+}
+
+// UploadFileCompressed compresses the file with the given config and uploads it.
+func (m *MultipartUploader) UploadFileCompressed(ctx context.Context, filePath string, maxConcurrency int, cfg *compress.Config) (int64, error) {
+	// Open input file
+	file, err := os.Open(filePath)
+	if err != nil {
+		return 0, fmt.Errorf("failed to open file: %w", err)
+	}
+	defer file.Close()
+
+	// Create a buffer to hold the compressed data
+	var compressedBuf bytes.Buffer
+
+	if err := compress.Compress(ctx, file, &compressedBuf, cfg); err != nil {
+		return 0, fmt.Errorf("failed to compress file: %w", err)
+	}
+
+	// Now upload the compressed data using multipart
+	compressedData := compressedBuf.Bytes()
+	compressedSize := int64(len(compressedData))
+
+	// Calculate number of parts based on compressed size
+	numParts := int((compressedSize + gcpMultipartUploadChunkSize - 1) / gcpMultipartUploadChunkSize)
+	if numParts == 0 {
+		numParts = 1
+	}
+
+	// Initiate multipart upload
+	uploadID, err := m.initiateUpload(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("failed to initiate upload: %w", err)
+	}
+
+	g, ctx := errgroup.WithContext(ctx)
+	g.SetLimit(maxConcurrency)
+
+	var partsMu sync.Mutex
+	parts := make([]Part, numParts)
+
+	for partNumber := 1; partNumber <= numParts; partNumber++ {
+		partNum := partNumber
+		g.Go(func() error {
+			offset := int64(partNum-1) * gcpMultipartUploadChunkSize
+			chunkSize := int64(gcpMultipartUploadChunkSize)
+			if offset+chunkSize > compressedSize {
+				chunkSize = compressedSize - offset
+			}
+
+			chunk := compressedData[offset : offset+chunkSize]
+
+			etag, err := m.uploadPart(ctx, uploadID, partNum, chunk)
+			if err != nil {
+				return fmt.Errorf("failed to upload part %d: %w", partNum, err)
+			}
+
+			partsMu.Lock()
+			parts[partNum-1] = Part{
+				PartNumber: partNum,
+				ETag:       etag,
+			}
+			partsMu.Unlock()
+
+			return nil
+		})
+	}
+
+	if err := g.Wait(); err != nil {
+		return 0, fmt.Errorf("upload failed: %w", err)
+	}
+
+	if err := m.completeUpload(ctx, uploadID, parts); err != nil {
+		return 0, fmt.Errorf("failed to complete upload: %w", err)
+	}
+
+	return compressedSize, nil
 }

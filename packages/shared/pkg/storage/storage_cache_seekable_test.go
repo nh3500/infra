@@ -72,7 +72,7 @@ func TestCachedFileObjectProvider_WriteFromFileSystem(t *testing.T) {
 
 		inner := storagemocks.NewMockSeekable(t)
 		inner.EXPECT().
-			StoreFile(mock.Anything, mock.Anything).
+			StoreFile(mock.Anything, mock.Anything, mock.Anything).
 			Return(nil)
 
 		featureFlags := storagemocks.NewMockFeatureFlagsClient(t)
@@ -82,7 +82,7 @@ func TestCachedFileObjectProvider_WriteFromFileSystem(t *testing.T) {
 		c := cachedSeekable{path: cacheDir, inner: inner, chunkSize: 1024, flags: featureFlags, tracer: noopTracer}
 
 		// write temp file
-		err = c.StoreFile(t.Context(), tempFilename)
+		err = c.StoreFile(t.Context(), tempFilename, nil)
 		require.NoError(t, err)
 
 		// file is written asynchronously, wait for it to finish

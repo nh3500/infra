@@ -8,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"time"
+
+	"github.com/e2b-dev/infra/packages/shared/pkg/storage/compress"
 )
 
 type fsStorage struct {
@@ -18,7 +20,10 @@ type fsStorage struct {
 var _ StorageProvider = (*fsStorage)(nil)
 
 type fsObject struct {
-	path string
+	path       string
+	compressed bool
+
+	seekableReader compress.SeekableReader
 }
 
 var (
@@ -47,15 +52,32 @@ func (s *fsStorage) UploadSignedURL(_ context.Context, _ string, _ time.Duration
 	return "", fmt.Errorf("file system storage does not support signed URLs")
 }
 
-func (s *fsStorage) OpenSeekable(_ context.Context, path string, _ SeekableObjectType) (Seekable, error) {
-	dir := filepath.Dir(s.getPath(path))
+func (s *fsStorage) OpenSeekable(_ context.Context, path string, _ SeekableObjectType, compressed bool) (Seekable, error) {
+	fullPath := s.getPath(path)
+	dir := filepath.Dir(fullPath)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
 
-	return &fsObject{
-		path: s.getPath(path),
-	}, nil
+	obj := &fsObject{
+		path:       fullPath,
+		compressed: compressed,
+	}
+
+	if compressed {
+		// Try to initialize a seekable decompression reader.
+		// If the file doesn't exist yet (write path) or isn't compressed,
+		// fall back to raw mode silently — this enables auto-detection.
+		if _, err := os.Stat(fullPath); err == nil {
+			if err := obj.initSeekableReader(); err != nil {
+				// Not a compressed file — fall back to raw
+				obj.compressed = false
+				obj.seekableReader = nil
+			}
+		}
+	}
+
+	return obj, nil
 }
 
 func (s *fsStorage) OpenBlob(_ context.Context, path string, _ ObjectType) (Blob, error) {
@@ -96,7 +118,7 @@ func (o *fsObject) Put(_ context.Context, data []byte) error {
 	return err
 }
 
-func (o *fsObject) StoreFile(_ context.Context, path string) error {
+func (o *fsObject) StoreFile(_ context.Context, path string, compressConfig *compress.Config) error {
 	r, err := os.Open(path)
 	if err != nil {
 		return fmt.Errorf("failed to open file %s: %w", path, err)
@@ -109,15 +131,24 @@ func (o *fsObject) StoreFile(_ context.Context, path string) error {
 	}
 	defer handle.Close()
 
-	_, err = io.Copy(handle, r)
-	if err != nil {
+	if compressConfig == nil {
+		_, err = io.Copy(handle, r)
 		return err
 	}
 
-	return nil
+	return compressWithConfig(r, handle, compressConfig)
+}
+
+// compressWithConfig compresses src using the given config and writes to dst.
+func compressWithConfig(src io.Reader, dst io.Writer, cfg *compress.Config) error {
+	return compress.Compress(context.Background(), src, dst, cfg)
 }
 
 func (o *fsObject) ReadAt(_ context.Context, buff []byte, off int64) (n int, err error) {
+	if o.compressed && o.seekableReader != nil {
+		return o.seekableReader.ReadAt(buff, off)
+	}
+
 	handle, err := o.getHandle(true)
 	if err != nil {
 		return 0, err
@@ -137,6 +168,10 @@ func (o *fsObject) Exists(_ context.Context) (bool, error) {
 }
 
 func (o *fsObject) Size(_ context.Context) (int64, error) {
+	if o.compressed && o.seekableReader != nil {
+		return o.seekableReader.Seek(0, io.SeekEnd)
+	}
+
 	handle, err := o.getHandle(true)
 	if err != nil {
 		return 0, err
@@ -149,6 +184,23 @@ func (o *fsObject) Size(_ context.Context) (int64, error) {
 	}
 
 	return fileInfo.Size(), nil
+}
+
+// initSeekableReader opens the file and creates an auto-detecting seekable reader.
+func (o *fsObject) initSeekableReader() error {
+	f, err := os.Open(o.path)
+	if err != nil {
+		return fmt.Errorf("failed to open file: %w", err)
+	}
+
+	r, err := compress.NewSeekableReader(f)
+	if err != nil {
+		f.Close()
+		return fmt.Errorf("failed to create seekable reader: %w", err)
+	}
+
+	o.seekableReader = r
+	return nil
 }
 
 func (o *fsObject) Delete(_ context.Context) error {

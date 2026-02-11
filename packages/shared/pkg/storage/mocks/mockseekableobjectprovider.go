@@ -8,6 +8,8 @@ import (
 	"context"
 
 	mock "github.com/stretchr/testify/mock"
+
+	"github.com/e2b-dev/infra/packages/shared/pkg/storage/compress"
 )
 
 // NewMockSeekable creates a new instance of MockSeekable. It also registers a testing interface on the mock and a cleanup function to assert the mocks expectations.
@@ -170,16 +172,16 @@ func (_c *MockSeekable_Size_Call) RunAndReturn(run func(ctx context.Context) (in
 }
 
 // StoreFile provides a mock function for the type MockSeekable
-func (_mock *MockSeekable) StoreFile(ctx context.Context, path string) error {
-	ret := _mock.Called(ctx, path)
+func (_mock *MockSeekable) StoreFile(ctx context.Context, path string, compressConfig *compress.Config) error {
+	ret := _mock.Called(ctx, path, compressConfig)
 
 	if len(ret) == 0 {
 		panic("no return value specified for StoreFile")
 	}
 
 	var r0 error
-	if returnFunc, ok := ret.Get(0).(func(context.Context, string) error); ok {
-		r0 = returnFunc(ctx, path)
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, *compress.Config) error); ok {
+		r0 = returnFunc(ctx, path, compressConfig)
 	} else {
 		r0 = ret.Error(0)
 	}
@@ -194,11 +196,12 @@ type MockSeekable_StoreFile_Call struct {
 // StoreFile is a helper method to define mock.On call
 //   - ctx context.Context
 //   - path string
-func (_e *MockSeekable_Expecter) StoreFile(ctx interface{}, path interface{}) *MockSeekable_StoreFile_Call {
-	return &MockSeekable_StoreFile_Call{Call: _e.mock.On("StoreFile", ctx, path)}
+//   - compressConfig *compress.Config
+func (_e *MockSeekable_Expecter) StoreFile(ctx interface{}, path interface{}, compressConfig interface{}) *MockSeekable_StoreFile_Call {
+	return &MockSeekable_StoreFile_Call{Call: _e.mock.On("StoreFile", ctx, path, compressConfig)}
 }
 
-func (_c *MockSeekable_StoreFile_Call) Run(run func(ctx context.Context, path string)) *MockSeekable_StoreFile_Call {
+func (_c *MockSeekable_StoreFile_Call) Run(run func(ctx context.Context, path string, compressConfig *compress.Config)) *MockSeekable_StoreFile_Call {
 	_c.Call.Run(func(args mock.Arguments) {
 		var arg0 context.Context
 		if args[0] != nil {
@@ -208,9 +211,14 @@ func (_c *MockSeekable_StoreFile_Call) Run(run func(ctx context.Context, path st
 		if args[1] != nil {
 			arg1 = args[1].(string)
 		}
+		var arg2 *compress.Config
+		if args[2] != nil {
+			arg2 = args[2].(*compress.Config)
+		}
 		run(
 			arg0,
 			arg1,
+			arg2,
 		)
 	})
 	return _c
@@ -221,7 +229,7 @@ func (_c *MockSeekable_StoreFile_Call) Return(err error) *MockSeekable_StoreFile
 	return _c
 }
 
-func (_c *MockSeekable_StoreFile_Call) RunAndReturn(run func(ctx context.Context, path string) error) *MockSeekable_StoreFile_Call {
+func (_c *MockSeekable_StoreFile_Call) RunAndReturn(run func(ctx context.Context, path string, compressConfig *compress.Config) error) *MockSeekable_StoreFile_Call {
 	_c.Call.Return(run)
 	return _c
 }

@@ -23,6 +23,7 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/consts"
 	"github.com/e2b-dev/infra/packages/shared/pkg/limit"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
+	compresslib "github.com/e2b-dev/infra/packages/shared/pkg/storage/compress"
 	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
 	"github.com/e2b-dev/infra/packages/shared/pkg/utils"
 )
@@ -60,6 +61,30 @@ var (
 	))
 )
 
+// readerAtWithoutContext wraps a gcpObject to implement io.ReaderAt
+// (without context), which is needed by the zstd seekable reader.
+type readerAtWithoutContext struct {
+	obj *gcpObject
+	ctx context.Context
+}
+
+var _ io.ReaderAt = (*readerAtWithoutContext)(nil)
+
+func newReaderAtWithoutContext(obj *gcpObject, ctx context.Context) *readerAtWithoutContext {
+	return &readerAtWithoutContext{
+		obj: obj,
+		ctx: ctx,
+	}
+}
+
+func (r *readerAtWithoutContext) ReadAt(p []byte, off int64) (n int, err error) {
+	return r.obj.readAt(r.ctx, p, off)
+}
+
+func (r *readerAtWithoutContext) newReaderSeeker(size int64) io.ReadSeeker {
+	return io.NewSectionReader(r, 0, size)
+}
+
 type gcpStorage struct {
 	client *storage.Client
 	bucket *storage.BucketHandle
@@ -70,9 +95,12 @@ type gcpStorage struct {
 var _ StorageProvider = (*gcpStorage)(nil)
 
 type gcpObject struct {
-	storage *gcpStorage
-	path    string
-	handle  *storage.ObjectHandle
+	storage    *gcpStorage
+	path       string
+	handle     *storage.ObjectHandle
+	compressed bool
+
+	seekableReader compresslib.SeekableReader
 
 	limiter *limit.Limiter
 }
@@ -146,7 +174,7 @@ func (s *gcpStorage) UploadSignedURL(_ context.Context, path string, ttl time.Du
 	return url, nil
 }
 
-func (s *gcpStorage) OpenSeekable(_ context.Context, path string, _ SeekableObjectType) (Seekable, error) {
+func (s *gcpStorage) OpenSeekable(ctx context.Context, path string, _ SeekableObjectType, compressed bool) (Seekable, error) {
 	handle := s.bucket.Object(path).Retryer(
 		storage.WithMaxAttempts(googleMaxAttempts),
 		storage.WithPolicy(storage.RetryAlways),
@@ -159,13 +187,32 @@ func (s *gcpStorage) OpenSeekable(_ context.Context, path string, _ SeekableObje
 		),
 	)
 
-	return &gcpObject{
-		storage: s,
-		path:    path,
-		handle:  handle,
+	obj := &gcpObject{
+		storage:    s,
+		path:       path,
+		handle:     handle,
+		limiter:    s.limiter,
+		compressed: compressed,
+	}
 
-		limiter: s.limiter,
-	}, nil
+	if compressed {
+		// Try to initialize a seekable decompression reader.
+		// If the object isn't compressed, fall back to raw mode silently —
+		// this enables auto-detection so compressed and uncompressed builds coexist.
+		size, err := obj.size(ctx)
+		if err == nil {
+			seekableRdr := newReaderAtWithoutContext(obj, ctx).newReaderSeeker(size)
+			if r, err := compresslib.NewSeekableReader(seekableRdr); err == nil {
+				obj.seekableReader = r
+			} else {
+				obj.compressed = false
+			}
+		} else {
+			obj.compressed = false
+		}
+	}
+
+	return obj, nil
 }
 
 func (s *gcpStorage) OpenBlob(_ context.Context, path string, _ ObjectType) (Blob, error) {
@@ -208,6 +255,14 @@ func (o *gcpObject) Exists(ctx context.Context) (bool, error) {
 }
 
 func (o *gcpObject) Size(ctx context.Context) (int64, error) {
+	if o.compressed && o.seekableReader != nil {
+		return o.seekableReader.Seek(0, io.SeekEnd)
+	}
+
+	return o.size(ctx)
+}
+
+func (o *gcpObject) size(ctx context.Context) (int64, error) {
 	ctx, cancel := context.WithTimeout(ctx, googleOperationTimeout)
 	defer cancel()
 
@@ -225,6 +280,14 @@ func (o *gcpObject) Size(ctx context.Context) (int64, error) {
 }
 
 func (o *gcpObject) ReadAt(ctx context.Context, buff []byte, off int64) (n int, err error) {
+	if o.compressed && o.seekableReader != nil {
+		return o.seekableReader.ReadAt(buff, off)
+	}
+
+	return o.readAt(ctx, buff, off)
+}
+
+func (o *gcpObject) readAt(ctx context.Context, buff []byte, off int64) (n int, err error) {
 	timer := googleReadTimerFactory.Begin(attribute.String(gcsOperationAttr, gcsOperationAttrReadAt))
 
 	ctx, cancel := context.WithTimeout(ctx, googleReadTimeout)
@@ -316,7 +379,7 @@ func (o *gcpObject) WriteTo(ctx context.Context, dst io.Writer) (int64, error) {
 	return n, nil
 }
 
-func (o *gcpObject) StoreFile(ctx context.Context, path string) (e error) {
+func (o *gcpObject) StoreFile(ctx context.Context, path string, compressConfig *compresslib.Config) (e error) {
 	ctx, span := tracer.Start(ctx, "write to gcp from file system")
 	defer func() {
 		recordError(span, e)
@@ -331,9 +394,9 @@ func (o *gcpObject) StoreFile(ctx context.Context, path string) (e error) {
 		return fmt.Errorf("failed to get file size: %w", err)
 	}
 
-	// If the file is too small, the overhead of writing in parallel isn't worth the effort.
+	// If the file is too small and not compressed, the overhead of writing in parallel isn't worth the effort.
 	// Write it in one shot instead.
-	if fileInfo.Size() < gcpMultipartUploadChunkSize {
+	if compressConfig == nil && fileInfo.Size() < gcpMultipartUploadChunkSize {
 		timer := googleWriteTimerFactory.Begin(
 			attribute.String(gcsOperationAttr, gcsOperationAttrWriteFromFileSystemOneShot),
 		)
@@ -390,7 +453,13 @@ func (o *gcpObject) StoreFile(ctx context.Context, path string) (e error) {
 	}
 
 	start := time.Now()
-	count, err := uploader.UploadFileInParallel(ctx, path, maxConcurrency)
+
+	var count int64
+	if compressConfig != nil {
+		count, err = uploader.UploadFileCompressed(ctx, path, maxConcurrency, compressConfig)
+	} else {
+		count, err = uploader.UploadFileInParallel(ctx, path, maxConcurrency)
+	}
 	if err != nil {
 		timer.Failure(ctx, count)
 
@@ -404,6 +473,7 @@ func (o *gcpObject) StoreFile(ctx context.Context, path string) (e error) {
 		zap.Int("max_concurrency", maxConcurrency),
 		zap.Int64("file_size", fileInfo.Size()),
 		zap.Int64("duration", time.Since(start).Milliseconds()),
+		zap.Bool("compressed", compressConfig != nil),
 	)
 
 	timer.Success(ctx, count)

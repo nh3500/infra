@@ -85,7 +85,7 @@ func NewStorage(
 		if !ok {
 			return nil, build.UnknownDiffTypeError{DiffType: fileType}
 		}
-		object, err := persistence.OpenSeekable(ctx, objectPath, objectType)
+		object, err := persistence.OpenSeekable(ctx, objectPath, objectType, false)
 		if err != nil {
 			return nil, err
 		}

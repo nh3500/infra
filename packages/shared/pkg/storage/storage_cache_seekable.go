@@ -18,6 +18,7 @@ import (
 
 	featureflags "github.com/e2b-dev/infra/packages/shared/pkg/feature-flags"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
+	"github.com/e2b-dev/infra/packages/shared/pkg/storage/compress"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage/lock"
 	"github.com/e2b-dev/infra/packages/shared/pkg/telemetry"
 	"github.com/e2b-dev/infra/packages/shared/pkg/utils"
@@ -158,7 +159,7 @@ func (c *cachedSeekable) Size(ctx context.Context) (n int64, e error) {
 	return size, nil
 }
 
-func (c *cachedSeekable) StoreFile(ctx context.Context, path string) (e error) {
+func (c *cachedSeekable) StoreFile(ctx context.Context, path string, compressConfig *compress.Config) (e error) {
 	ctx, span := c.tracer.Start(ctx, "write object from file system",
 		trace.WithAttributes(attribute.String("path", path)),
 	)
@@ -193,7 +194,7 @@ func (c *cachedSeekable) StoreFile(ctx context.Context, path string) (e error) {
 		})
 	}
 
-	return c.inner.StoreFile(ctx, path)
+	return c.inner.StoreFile(ctx, path, compressConfig)
 }
 
 func (c *cachedSeekable) goCtx(ctx context.Context, fn func(context.Context)) {
