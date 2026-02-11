@@ -271,12 +271,19 @@ func crossProcessServe() error {
 
 	data := NewMemorySlicer(content, pageSize)
 
+	nrPages := uintptr(len(content)) / uintptr(pageSize)
+	PageState := make([]memory.PageState, nrPages)
+	for i := range PageState {
+		PageState[i] = memory.Unfaulted
+	}
+
 	m := memory.NewMapping([]memory.Region{
 		{
 			BaseHostVirtAddr: memoryStart,
 			Size:             uintptr(len(content)),
 			Offset:           0,
 			PageSize:         uintptr(pageSize),
+			PageState:        PageState,
 		},
 	})
 
