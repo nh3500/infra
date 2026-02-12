@@ -15,6 +15,15 @@ func (e AddressNotFoundError) Error() string {
 	return fmt.Sprintf("host virtual address %d not found in any mapping", e.hostVirtAddr)
 }
 
+type AddressNotPageAlignedError struct {
+	hostVirtAddr uintptr
+	pageSize     uintptr
+}
+
+func (e AddressNotPageAlignedError) Error() string {
+	return fmt.Sprintf("host virtual address %d not aligned in regions page size %d", e.hostVirtAddr, e.pageSize)
+}
+
 type OffsetNotFoundError struct {
 	offset int64
 }
@@ -39,11 +48,15 @@ func NewMappingFromFc(regions []*models.GuestMemoryRegionMapping) (*Mapping, err
 			return nil, fmt.Errorf("missing required fields for memory region %d", i)
 		}
 
+		nrPages := *infoRegion.Size / *infoRegion.PageSize
+		PageState := make([]PageState, nrPages)
+
 		r[i] = Region{
 			BaseHostVirtAddr: uintptr(*infoRegion.BaseHostVirtAddr),
 			Size:             uintptr(*infoRegion.Size),
 			Offset:           uintptr(*infoRegion.Offset),
 			PageSize:         uintptr(*infoRegion.PageSize),
+			PageState:        PageState,
 		}
 	}
 
@@ -103,4 +116,50 @@ func (m *Mapping) GetHostVirtAddr(off int64) (uintptr, uintptr, error) {
 	}
 
 	return region.shiftedHostVirtAddr(off), region.PageSize, nil
+}
+
+// GetPageState returns the state of the page with the given start address.
+func (m *Mapping) GetPageState(hostVirtAddr uintptr) (PageState, error) {
+	for _, r := range m.Regions {
+		if r.addrInRegion(hostVirtAddr) {
+			if hostVirtAddr%r.PageSize != 0 {
+				return "", AddressNotPageAlignedError{hostVirtAddr: hostVirtAddr, pageSize: r.PageSize}
+			}
+
+			return r.pageState(hostVirtAddr), nil
+		}
+	}
+
+	return "", AddressNotFoundError{hostVirtAddr: hostVirtAddr}
+}
+
+// SetPageState sets a new state for a range of pages.
+func (m *Mapping) SetPageState(startHostVirtAddr uintptr, endHostVirtAddr uintptr, pageState PageState) error {
+	for i := range m.Regions {
+		if m.Regions[i].addrInRegion(startHostVirtAddr) {
+			// The entirety of the range needs to be in the same region. In other words: we can't have here a region
+			// [startHostVirtAddr, endHostVirtAddr) that spans across more than one guest memory regions
+			if !m.Regions[i].addrInRegion(endHostVirtAddr - 1) {
+				return AddressNotFoundError{hostVirtAddr: endHostVirtAddr}
+			}
+
+			// Both start and end addresses need to be page aligned.
+			pageSize := m.Regions[i].PageSize
+			if startHostVirtAddr%pageSize != 0 {
+				return AddressNotPageAlignedError{hostVirtAddr: startHostVirtAddr, pageSize: pageSize}
+			}
+
+			if endHostVirtAddr%pageSize != 0 {
+				return AddressNotPageAlignedError{hostVirtAddr: endHostVirtAddr, pageSize: pageSize}
+			}
+
+			for addr := startHostVirtAddr; addr < endHostVirtAddr; addr += pageSize {
+				m.Regions[i].setPageState(addr, pageState)
+			}
+
+			return nil
+		}
+	}
+
+	return AddressNotFoundError{hostVirtAddr: startHostVirtAddr}
 }

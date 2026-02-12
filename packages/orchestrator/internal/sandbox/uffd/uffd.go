@@ -144,6 +144,15 @@ func (u *Uffd) handle(ctx context.Context, sandboxId string, fdExit *fdexit.FdEx
 		return fmt.Errorf("failed parsing memory mapping data: %w", err)
 	}
 
+	// Initialize PageState for each region (not included in JSON serialization)
+	for i := range regions {
+		numPages := regions[i].Size / regions[i].PageSize
+		regions[i].PageState = make([]memory.PageState, numPages)
+		for j := range regions[i].PageState {
+			regions[i].PageState[j] = memory.Unfaulted
+		}
+	}
+
 	controlMsgs, err := syscall.ParseSocketControlMessage(uffdBuf[:numBytesFd])
 	if err != nil {
 		return fmt.Errorf("failed parsing control messages: %w", err)
