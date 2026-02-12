@@ -16,6 +16,12 @@ struct uffd_pagefault {
 	__u64	address;
 	__u32 ptid;
 };
+
+struct uffd_remove {
+	__u64 start;
+	__u64 end;
+};
+
 */
 import "C"
 
@@ -30,14 +36,18 @@ const (
 
 	UFFD_API             = C.UFFD_API
 	UFFD_EVENT_PAGEFAULT = C.UFFD_EVENT_PAGEFAULT
+	UFFD_EVENT_REMOVE    = C.UFFD_EVENT_REMOVE
 
 	UFFDIO_REGISTER_MODE_MISSING = C.UFFDIO_REGISTER_MODE_MISSING
 
 	UFFDIO_API      = C.UFFDIO_API
 	UFFDIO_REGISTER = C.UFFDIO_REGISTER
 	UFFDIO_COPY     = C.UFFDIO_COPY
+	UFFDIO_ZEROPAGE = C.UFFDIO_ZEROPAGE
 
 	UFFD_PAGEFAULT_FLAG_WRITE = C.UFFD_PAGEFAULT_FLAG_WRITE
+	UFFD_PAGEFAULT_FLAG_MINOR = C.UFFD_PAGEFAULT_FLAG_MINOR
+	UFFD_PAGEFAULT_FLAG_WP    = C.UFFD_PAGEFAULT_FLAG_WP
 
 	UFFD_FEATURE_MISSING_HUGETLBFS = C.UFFD_FEATURE_MISSING_HUGETLBFS
 )
@@ -49,11 +59,13 @@ type (
 
 	UffdMsg       = C.struct_uffd_msg
 	UffdPagefault = C.struct_uffd_pagefault
+	UffdRemove    = C.struct_uffd_remove
 
 	UffdioAPI          = C.struct_uffdio_api
 	UffdioRegister     = C.struct_uffdio_register
 	UffdioRange        = C.struct_uffdio_range
 	UffdioCopy         = C.struct_uffdio_copy
+	UffdioZero         = C.struct_uffdio_zeropage
 	UffdioWriteProtect = C.struct_uffdio_writeprotect
 )
 
@@ -88,6 +100,14 @@ func newUffdioCopy(b []byte, address CULong, pagesize CULong, mode CULong, bytes
 	}
 }
 
+func newUffdioZero(address, pagesize, mode CULong) UffdioZero {
+	return UffdioZero{
+		_range:   newUffdioRange(address, pagesize),
+		mode:     mode,
+		zeropage: 0,
+	}
+}
+
 func getMsgEvent(msg *UffdMsg) CUChar {
 	return msg.event
 }
@@ -115,6 +135,21 @@ func (f Fd) copy(addr, pagesize uintptr, data []byte, mode CULong) error {
 	// Check if the copied size matches the requested pagesize
 	if cpy.copy != CLong(pagesize) {
 		return fmt.Errorf("UFFDIO_COPY copied %d bytes, expected %d", cpy.copy, pagesize)
+	}
+
+	return nil
+}
+
+func (f Fd) zero(addr, pagesize uintptr, mode CULong) error {
+	zero := newUffdioZero(CULong(addr)&^CULong(pagesize-1), CULong(pagesize), mode)
+
+	if _, _, errno := syscall.Syscall(syscall.SYS_IOCTL, uintptr(f), UFFDIO_ZEROPAGE, uintptr(unsafe.Pointer(&zero))); errno != 0 {
+		return errno
+	}
+
+	// Check if the bytes actually zeroed out by the kernel match the page size
+	if zero.zeropage != CLong(pagesize) {
+		return fmt.Errorf("UFFDIO_ZEROPAGE copied %d bytes, expected %d", zero.zeropage, pagesize)
 	}
 
 	return nil
