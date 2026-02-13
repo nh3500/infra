@@ -4,6 +4,7 @@ PROVIDER ?= gcp
 
 -include ${ENV_FILE}
 
+PROVIDER ?= gcp
 AWS_BUCKET_PREFIX ?= $(PREFIX)$(AWS_ACCOUNT_ID)-
 
 .PHONY: provider-login
@@ -104,6 +105,15 @@ ifeq ($(PROVIDER),aws)
 	gsutil -m cp -r gs://e2b-prod-public-builds/firecrackers/* ./.firecrackers/
 	aws s3 cp ./.kernels/ s3://${AWS_BUCKET_PREFIX}fc-kernels/ --recursive --profile ${AWS_PROFILE}
 	aws s3 cp ./.firecrackers/ s3://${AWS_BUCKET_PREFIX}fc-versions/ --recursive --profile ${AWS_PROFILE}
+	rm -rf ./.kernels
+	rm -rf ./.firecrackers
+else ifeq ($(PROVIDER),oci)
+	mkdir -p ./.kernels
+	mkdir -p ./.firecrackers
+	gsutil -m cp -r gs://e2b-prod-public-builds/kernels/* ./.kernels/
+	gsutil -m cp -r gs://e2b-prod-public-builds/firecrackers/* ./.firecrackers/
+	oci os object bulk-upload --bucket-name $(PREFIX)fc-kernels --src-dir ./.kernels/ --overwrite --content-type application/octet-stream
+	oci os object bulk-upload --bucket-name $(PREFIX)fc-versions --src-dir ./.firecrackers/ --overwrite --content-type application/octet-stream
 	rm -rf ./.kernels
 	rm -rf ./.firecrackers
 else
