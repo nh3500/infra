@@ -80,6 +80,25 @@ resource "oci_core_instance_configuration" "client" {
 
       freeform_tags = var.labels
     }
+
+    # Cache block volumes — created per instance, deleted with instance
+    dynamic "block_volumes" {
+      for_each = range(var.client_cluster_cache_disk_count)
+      content {
+        create_details {
+          compartment_id = var.oci_compartment_id
+          display_name   = "${local.client_pool_name}-cache-${block_volumes.value}"
+          size_in_gbs    = var.client_cluster_cache_disk_size_gb
+          vpus_per_gb    = var.client_cluster_cache_disk_type # default 20 (Higher Performance)
+        }
+        attach_details {
+          type         = "paravirtualized"
+          display_name = "${local.client_pool_name}-cache-${block_volumes.value}"
+          is_read_only = false
+          is_shareable = false
+        }
+      }
+    }
   }
 
   freeform_tags = var.labels
@@ -94,6 +113,26 @@ resource "oci_core_instance_pool" "client" {
   placement_configurations {
     availability_domain = var.oci_availability_domain
     primary_subnet_id   = module.network.public_subnet_id
+  }
+
+  # docker.<domain> → docker-reverse-proxy
+  load_balancers {
+    backend_set_name = module.network.docker_reverse_proxy_backend_set_name
+    load_balancer_id = module.network.lb_id
+    port             = var.docker_reverse_proxy_port.port
+    vnic_selection   = "PrimaryVnic"
+  }
+
+  # *.<domain> → session/client-proxy
+  load_balancers {
+    backend_set_name = module.network.session_backend_set_name
+    load_balancer_id = module.network.lb_id
+    port             = var.edge_proxy_port.port
+    vnic_selection   = "PrimaryVnic"
+  }
+
+  lifecycle {
+    ignore_changes = [load_balancers]
   }
 
   freeform_tags = var.labels

@@ -71,14 +71,18 @@ resource "oci_core_instance_pool" "server" {
     primary_subnet_id   = module.network.public_subnet_id
   }
 
-  freeform_tags = var.labels
-}
+  # OCI auto-registers all pool instances as LB backends.
+  # No separate oci_load_balancer_backend resource needed.
+  load_balancers {
+    backend_set_name = module.network.nomad_backend_set_name
+    load_balancer_id = module.network.lb_id
+    port             = var.nomad_port
+    vnic_selection   = "PrimaryVnic"
+  }
 
-# Register server instances with the Nomad LB backend set
-resource "oci_load_balancer_backend" "server" {
-  count            = var.server_cluster_size
-  load_balancer_id = module.network.lb_id
-  backendset_name  = module.network.nomad_backend_set_name
-  ip_address       = oci_core_instance_pool.server.load_balancers[count.index].ip_address
-  port             = var.nomad_port
+  lifecycle {
+    ignore_changes = [load_balancers]
+  }
+
+  freeform_tags = var.labels
 }

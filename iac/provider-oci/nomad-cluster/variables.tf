@@ -247,8 +247,32 @@ variable "build_cluster_cache_disk_count" {
   type = number
 }
 
+variable "build_cluster_cache_disk_size_gb" {
+  description = "Size of each cache block volume for build nodes in GB"
+  type        = number
+  default     = 200
+}
+
+variable "build_cluster_cache_disk_type" {
+  description = "OCI VPU per GB: 0=Lower Cost, 10=Balanced, 20=Higher Performance"
+  type        = number
+  default     = 20
+}
+
 variable "client_cluster_cache_disk_count" {
   type = number
+}
+
+variable "client_cluster_cache_disk_size_gb" {
+  description = "Size of each cache block volume for client/orchestrator nodes in GB"
+  type        = number
+  default     = 375
+}
+
+variable "client_cluster_cache_disk_type" {
+  description = "OCI VPU per GB: 0=Lower Cost, 10=Balanced, 20=Higher Performance"
+  type        = number
+  default     = 20
 }
 
 variable "ssh_public_key" {

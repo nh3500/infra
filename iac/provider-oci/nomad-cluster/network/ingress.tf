@@ -68,10 +68,43 @@ resource "oci_load_balancer_load_balancer" "main" {
   freeform_tags = var.labels
 }
 
-# --- TLS Certificate (LetsEncrypt via Cloudflare DNS challenge recommended) ---
-# Note: OCI LB can use OCI Certificate Service or imported certs.
-# For production, use oci_certificates_management_certificate with Cloudflare DNS-01 challenge
-# or import existing certs. Placeholder listener uses port 443.
+# --- TLS: Cloudflare Origin CA Certificate ---
+# Cloudflare is already the CDN/proxy — Origin CA is sufficient (trusted only by CF edge).
+# 15-year validity eliminates renewal automation entirely.
+
+resource "tls_private_key" "origin" {
+  algorithm = "RSA"
+  rsa_bits  = 2048
+}
+
+resource "tls_cert_request" "origin" {
+  private_key_pem = tls_private_key.origin.private_key_pem
+  subject {
+    common_name  = var.domain_name
+    organization = "Entrydesk"
+  }
+}
+
+resource "cloudflare_origin_ca_certificate" "lb" {
+  csr                = tls_cert_request.origin.cert_request_pem
+  hostnames          = [var.domain_name, "*.${var.domain_name}"]
+  request_type       = "origin-rsa"
+  requested_validity = 5475 # 15 years
+}
+
+resource "oci_load_balancer_certificate" "origin_ca" {
+  certificate_name   = "${var.prefix}origin-ca"
+  load_balancer_id   = oci_load_balancer_load_balancer.main.id
+  public_certificate = cloudflare_origin_ca_certificate.lb.certificate
+  private_key        = tls_private_key.origin.private_key_pem
+
+  # ca_certificate intentionally omitted — Cloudflare Origin CA root
+  # cannot be imported into OCI, and is not needed for TLS termination.
+
+  lifecycle {
+    create_before_destroy = true
+  }
+}
 
 # --- Backend Sets ---
 resource "oci_load_balancer_backend_set" "api" {
@@ -147,7 +180,6 @@ resource "oci_load_balancer_rule_set" "host_routing" {
 }
 
 # --- Listener (HTTPS on 443) ---
-# Note: For production, add ssl_configuration with certificate_ids
 resource "oci_load_balancer_listener" "https" {
   load_balancer_id         = oci_load_balancer_load_balancer.main.id
   name                     = "https-listener"
@@ -155,12 +187,12 @@ resource "oci_load_balancer_listener" "https" {
   port                     = 443
   protocol                 = "HTTP"
 
-  # TODO: Add ssl_configuration for production TLS termination:
-  # ssl_configuration {
-  #   certificate_ids          = [oci_certificates_management_certificate.main.id]
-  #   protocols                = ["TLSv1.2", "TLSv1.3"]
-  #   server_order_preference  = "ENABLED"
-  # }
+  ssl_configuration {
+    certificate_name        = oci_load_balancer_certificate.origin_ca.certificate_name
+    verify_peer_certificate = false
+    protocols               = ["TLSv1.2", "TLSv1.3"]
+    cipher_suite_name       = "oci-default-ssl-cipher-suite-v1"
+  }
 
   hostname_names = [
     oci_load_balancer_hostname.api.name,

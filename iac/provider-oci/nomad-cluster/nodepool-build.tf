@@ -70,6 +70,25 @@ resource "oci_core_instance_configuration" "build" {
 
       freeform_tags = var.labels
     }
+
+    # Cache block volumes — created per instance, deleted with instance
+    dynamic "block_volumes" {
+      for_each = range(var.build_cluster_cache_disk_count)
+      content {
+        create_details {
+          compartment_id = var.oci_compartment_id
+          display_name   = "${local.build_pool_name}-cache-${block_volumes.value}"
+          size_in_gbs    = var.build_cluster_cache_disk_size_gb
+          vpus_per_gb    = var.build_cluster_cache_disk_type # default 20 (Higher Performance)
+        }
+        attach_details {
+          type         = "paravirtualized"
+          display_name = "${local.build_pool_name}-cache-${block_volumes.value}"
+          is_read_only = false
+          is_shareable = false
+        }
+      }
+    }
   }
 
   freeform_tags = var.labels

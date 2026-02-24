@@ -78,5 +78,16 @@ resource "oci_core_instance_pool" "api" {
     primary_subnet_id   = module.network.public_subnet_id
   }
 
+  load_balancers {
+    backend_set_name = module.network.api_backend_set_name
+    load_balancer_id = module.network.lb_id
+    port             = var.api_port.port
+    vnic_selection   = "PrimaryVnic"
+  }
+
+  lifecycle {
+    ignore_changes = [load_balancers]
+  }
+
   freeform_tags = var.labels
 }
